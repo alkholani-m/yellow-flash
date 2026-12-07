@@ -1,0 +1,35 @@
+name: yellow_flash
+description: "تطبيق الوميض الأصفر لنقل الملفات بسرعة البرق."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # توليد ومسح الباركود السريع
+  qr_flutter: ^4.1.0
+  mobile_scanner: ^5.2.3
+
+  # اختيار الملفات والصلاحيات
+  file_picker: ^8.1.2
+  permission_handler: ^11.3.1
+  path_provider: ^2.1.4
+
+  # معرفة عنوان الـ IP ومعلومات الشبكة
+  network_info_plus: ^6.0.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/images/
