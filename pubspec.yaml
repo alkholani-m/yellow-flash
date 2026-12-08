@@ -15,8 +15,8 @@ dependencies:
   qr_flutter: ^4.1.0
   mobile_scanner: ^5.2.3
 
-  # اختيار الملفات والصلاحيات
-  file_picker: ^8.1.2
+  # اختيار الملفات والصلاحيات (محدّث للتوافق مع SDK 36)
+  file_picker: ^9.0.0
   permission_handler: ^11.3.1
   path_provider: ^2.1.4
 
