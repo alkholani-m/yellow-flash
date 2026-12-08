@@ -1,15 +1,16 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:qr_flutter/qr_flutter.dart';
-import 'shuriken_progress.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:app_settings/app_settings.dart';
 import 'transfer_engine.dart';
+import 'shuriken_progress.dart';
 
 void main() {
-  WidgetsFlutterBinding.ensureInitialized();
   runApp(const YellowFlashApp());
 }
 
@@ -23,7 +24,10 @@ class YellowFlashApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF0B0B0E),
-        primaryColor: const Color(0xFFFFD600),
+        colorScheme: const ColorScheme.dark(
+          primary: Color(0xFFFFD600),
+          secondary: Color(0xFFFF9100),
+        ),
       ),
       home: const Directionality(
         textDirection: TextDirection.rtl,
@@ -32,6 +36,8 @@ class YellowFlashApp extends StatelessWidget {
     );
   }
 }
+
+enum AppMode { idle, receiving, sending }
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -42,144 +48,242 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final YellowFlashEngine _engine = YellowFlashEngine();
+  MobileScannerController? _scannerController;
+  StreamSubscription<String>? _statusSub;
+  StreamSubscription<TransferProgress>? _progressSub;
+
+  AppMode _mode = AppMode.idle;
+  String? _qrData;
+  String? _receiverDisplayInfo;
+  String? _targetIp;
+  int? _targetPort;
+  List<File> _selectedFiles = [];
 
   String _statusMessage = 'جاهز للانتقال الآني بسرعة البرق';
-  Map<String, dynamic>? _receiverQrData;
-  Map<String, dynamic>? _connectedTarget;
-  List<File> _selectedFiles = [];
-  TransferProgress? _currentProgress;
-  bool _isScanning = false;
-  bool _isSending = false;
+  String? _errorDetail;
+  bool _showSystemButtons = false;
+
+  String _currentFileName = '';
+  double _progress = 0.0;
+  double _speedMBps = 0.0;
+  bool _isTransferring = false;
 
   @override
   void initState() {
     super.initState();
-    _requestAllPermissions();
-
-    _engine.statusStream.listen((msg) {
-      if (mounted) setState(() => _statusMessage = msg);
+    _statusSub = _engine.statusStream.listen((msg) {
+      if (!mounted) return;
+      setState(() => _statusMessage = msg);
     });
 
-    _engine.progressStream.listen((prog) {
-      if (mounted) {
-        setState(() {
-          _currentProgress = prog;
-          if (prog.isCompleted) {
-            _isSending = false;
-          }
-        });
-      }
-    });
-  }
-
-  Future<void> _requestAllPermissions() async {
-    await [
-      Permission.camera,
-      Permission.location,
-      Permission.storage,
-      Permission.manageExternalStorage,
-      Permission.nearbyWifiDevices,
-    ].request();
-  }
-
-  /// تفعيل وضع الاستقبال وعرض الباركود
-  Future<void> _activateReceiveMode() async {
-    setState(() {
-      _isScanning = false;
-      _connectedTarget = null;
-      _statusMessage = 'جاري توليد ختم الوميض الأصفر...';
-    });
-
-    try {
-      final qrMap = await _engine.startReceiverServer();
+    _progressSub = _engine.progressStream.listen((info) {
+      if (!mounted) return;
       setState(() {
-        _receiverQrData = qrMap;
-        _statusMessage = 'امسح الباركود من هاتف المرسل للبدء فوراً';
-      });
-    } catch (e) {
-      setState(() {
-        _statusMessage = 'تأكد من تفعيل الموقع والواي فاي: $e';
-      });
-    }
-  }
-
-  /// تفعيل وضع الإرسال وفتح ماسح الباركود
-  void _activateSendMode() {
-    _engine.stopAll();
-    setState(() {
-      _receiverQrData = null;
-      _connectedTarget = null;
-      _selectedFiles = [];
-      _isScanning = true;
-      _statusMessage = 'وجّه الكاميرا نحو باركود المستقبِل';
-    });
-  }
-
-  /// معالجة قراءة الباركود والاتصال التلقائي
-  Future<void> _onQrDetected(BarcodeCapture capture) async {
-    if (!_isScanning) return;
-    final rawValue = capture.barcodes.firstOrNull?.rawValue;
-    if (rawValue == null) return;
-
-    try {
-      final Map<String, dynamic> data = jsonDecode(rawValue);
-      if (data.containsKey('ip') && data.containsKey('port')) {
-        setState(() {
-          _isScanning = false;
-          _statusMessage = 'تم التقاط الختم! جاري الربط...';
-        });
-
-        bool connected = await _engine.connectToReceiver(data);
-        if (connected && mounted) {
-          setState(() {
-            _connectedTarget = data;
-          });
-          await _pickFiles();
+        _isTransferring = !info.isCompleted;
+        _currentFileName = info.fileName;
+        _progress = info.progress;
+        _speedMBps = info.speedMBps;
+        if (info.isCompleted) {
+          _statusMessage = 'اكتمل الانتقال الآني بنجاح (${info.fileName})!';
         }
-      }
-    } catch (_) {
-      // تجاهل أي باركود غير تابع للتطبيق
-    }
-  }
-
-  /// اختيار الملفات للإرسال
-  Future<void> _pickFiles() async {
-    FilePickerResult? result = await FilePicker.platform.pickFiles(
-      allowMultiple: true,
-      type: FileType.any,
-    );
-
-    if (result != null && result.paths.isNotEmpty) {
-      setState(() {
-        _selectedFiles = result.paths
-            .where((p) => p != null)
-            .map((p) => File(p!))
-            .toList();
-        _statusMessage = 'تم تحديد ${_selectedFiles.length} ملفات - اضغط إرسال';
       });
-    }
-  }
-
-  /// بدء الإرسال الفعلي
-  Future<void> _startSending() async {
-    if (_connectedTarget == null || _selectedFiles.isEmpty) return;
-
-    setState(() {
-      _isSending = true;
-      _statusMessage = 'انطلق الوميض الأصفر!';
     });
-
-    await _engine.sendFiles(
-      _connectedTarget!['ip'],
-      _connectedTarget!['port'],
-      _selectedFiles,
-    );
   }
 
   @override
   void dispose() {
+    _statusSub?.cancel();
+    _progressSub?.cancel();
+    _scannerController?.dispose();
     _engine.stopAll();
     super.dispose();
+  }
+
+  void _setError(String title, String detail, {bool showNetworkBtns = false}) {
+    setState(() {
+      _statusMessage = title;
+      _errorDetail = detail;
+      _showSystemButtons = showNetworkBtns;
+    });
+  }
+
+  void _clearError() {
+    setState(() {
+      _errorDetail = null;
+      _showSystemButtons = false;
+    });
+  }
+
+  Future<bool> _checkPermissionsAndServices() async {
+    _clearError();
+
+    final statuses = await [
+      Permission.camera,
+      Permission.locationWhenInUse,
+      Permission.storage,
+      Permission.nearbyWifiDevices,
+    ].request();
+
+    if (statuses[Permission.camera]?.isPermanentlyDenied == true) {
+      _setError(
+        'إذن الكاميرا مرفوض نهائياً',
+        'افتح إعدادات التطبيق وفعّل إذن الكاميرا لمسح الباركود.',
+      );
+      return false;
+    }
+
+    final locationService = await Permission.locationWhenInUse.serviceStatus;
+    if (!locationService.isEnabled) {
+      _setError(
+        'الموقع (GPS) مغلق حالياً',
+        'أندرويد يشترط تشغيل الموقع لاكتشاف الشبكة المحلية وعنوان IP.',
+        showNetworkBtns: true,
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  void _initScannerController() {
+    _scannerController?.dispose();
+    _scannerController = MobileScannerController(
+      facing: CameraFacing.back,
+      detectionSpeed: DetectionSpeed.noDuplicates,
+      formats: [BarcodeFormat.qrCode],
+    );
+  }
+
+  Future<void> _startReceiving() async {
+    if (!await _checkPermissionsAndServices()) return;
+
+    try {
+      final serverInfo = await _engine.startReceiverServer();
+      final jsonPayload = jsonEncode(serverInfo);
+
+      final String displayLabel = serverInfo['mode'] == 'hotspot'
+          ? 'نقطة اتصال: ${serverInfo['ssid']}'
+          : 'شبكة محلية: ${serverInfo['ip']}';
+
+      setState(() {
+        _mode = AppMode.receiving;
+        _qrData = jsonPayload;
+        _receiverDisplayInfo = displayLabel;
+        _statusMessage = 'امسح الباركود من هاتف المرسل للبدء فوراً';
+      });
+    } catch (e) {
+      _setError(
+        'تعذر بدء وضع الاستقبال',
+        'تأكد من تفعيل الواي فاي أو الموقع. التفاصيل: $e',
+        showNetworkBtns: true,
+      );
+    }
+  }
+
+  Future<void> _startSending() async {
+    if (!await _checkPermissionsAndServices()) return;
+
+    _initScannerController();
+    setState(() {
+      _mode = AppMode.sending;
+      _targetIp = null;
+      _targetPort = null;
+      _selectedFiles = [];
+      _statusMessage = 'وجّه الكاميرا نحو باركود المستقبِل...';
+    });
+  }
+
+  Future<void> _onQrDetected(BarcodeCapture capture) async {
+    if (_targetIp != null) return;
+    final raw = capture.barcodes.firstOrNull?.rawValue;
+    if (raw == null || raw.isEmpty) return;
+
+    try {
+      Map<String, dynamic> data;
+      if (raw.startsWith('{')) {
+        data = jsonDecode(raw) as Map<String, dynamic>;
+      } else if (raw.contains(':')) {
+        final parts = raw.split(':');
+        data = {
+          'mode': 'same_wifi',
+          'ip': parts[0],
+          'port': int.parse(parts[1]),
+        };
+      } else {
+        return;
+      }
+
+      await _scannerController?.stop();
+      setState(() {
+        _statusMessage = 'تم التقاط الختم! جاري ربط الاتصال...';
+      });
+
+      final connected = await _engine.connectToReceiver(data);
+      if (connected && mounted) {
+        setState(() {
+          _targetIp = data['ip'];
+          _targetPort = data['port'] ?? YellowFlashEngine.defaultPort;
+          _statusMessage = 'متصل بـ (${_targetIp}) — اختر الملفات للإرسال';
+        });
+      }
+    } catch (e) {
+      _setError(
+        'فشل الاتصال بالمستقبل',
+        'تعذر الربط بالشبكة المستهدفة: $e',
+        showNetworkBtns: true,
+      );
+    }
+  }
+
+  Future<void> _pickFiles() async {
+    _clearError();
+    try {
+      final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+      if (result != null && result.paths.isNotEmpty) {
+        setState(() {
+          _selectedFiles = result.paths.whereType<String>().map((p) => File(p)).toList();
+          _statusMessage = 'تم تحديد ${_selectedFiles.length} ملف جاهز للإرسال';
+        });
+      }
+    } catch (e) {
+      _setError('فشل اختيار الملفات', 'التفاصيل التقنية: $e');
+    }
+  }
+
+  Future<void> _sendNow() async {
+    if (_targetIp == null || _targetPort == null || _selectedFiles.isEmpty) {
+      _setError('بيانات الإرسال غير مكتملة', 'تأكد من مسح الباركود واختيار ملف واحد على الأقل.');
+      return;
+    }
+
+    _clearError();
+    try {
+      await _engine.sendFiles(_targetIp!, _targetPort!, _selectedFiles);
+    } catch (e) {
+      setState(() => _isTransferring = false);
+      _setError(
+        'انقطع الاتصال أثناء النقل',
+        'تأكد أن الهاتفين متصلان ببعضهما. الخطأ: $e',
+        showNetworkBtns: true,
+      );
+    }
+  }
+
+  void _reset() {
+    _scannerController?.dispose();
+    _scannerController = null;
+    _engine.stopAll();
+    _clearError();
+    setState(() {
+      _mode = AppMode.idle;
+      _qrData = null;
+      _receiverDisplayInfo = null;
+      _targetIp = null;
+      _targetPort = null;
+      _selectedFiles = [];
+      _isTransferring = false;
+      _statusMessage = 'جاهز للانتقال الآني بسرعة البرق';
+    });
   }
 
   @override
@@ -188,299 +292,354 @@ class _HomeScreenState extends State<HomeScreen> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // 1. صورة ميناتو الفخمة في الخلفية
           Image.asset(
             'assets/images/minato_bg.jpg',
             fit: BoxFit.cover,
-            errorBuilder: (context, error, stackTrace) {
-              return Container(
-                decoration: const BoxDecoration(
-                  gradient: RadialGradient(
-                    center: Alignment(0, -0.3),
-                    radius: 1.2,
-                    colors: [Color(0xFF2B2400), Color(0xFF0B0B0E)],
-                  ),
-                ),
-              );
-            },
+            alignment: Alignment.topCenter,
+            errorBuilder: (_, __, ___) => Container(color: const Color(0xFF0B0B0E)),
           ),
-
-          // 2. تدرج لوني يحافظ على وضوح صورة ميناتو في الأعلى ويبرز الأزرار في الأسفل
           Container(
-            decoration: BoxDecoration(
+            decoration: const BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                stops: const [0.0, 0.45, 0.85, 1.0],
                 colors: [
-                  Colors.black.withOpacity(0.25),
-                  Colors.black.withOpacity(0.45),
-                  const Color(0xFF0B0B0E).withOpacity(0.92),
-                  const Color(0xFF0B0B0E),
+                  Color(0x220B0B0E),
+                  Color(0x880B0B0E),
+                  Color(0xF50B0B0E),
+                  Color(0xFF0B0B0E),
                 ],
+                stops: [0.0, 0.45, 0.82, 1.0],
               ),
             ),
           ),
-
-          // 3. محتوى الشاشة التفاعلي
           SafeArea(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
               child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  // العنوان العلوي
+                  // الشريط العلوي
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       const Row(
                         children: [
-                          Icon(Icons.bolt, color: Color(0xFFFFD600), size: 30),
+                          Icon(Icons.bolt, color: Color(0xFFFFD600), size: 28),
                           SizedBox(width: 6),
                           Text(
                             'الوميض الأصفر',
                             style: TextStyle(
-                              fontSize: 24,
-                              fontWeight: FontWeight.w900,
                               color: Color(0xFFFFD600),
-                              letterSpacing: 0.5,
+                              fontSize: 22,
+                              fontWeight: FontWeight.w900,
                             ),
                           ),
                         ],
                       ),
-                      if (_receiverQrData != null ||
-                          _isScanning ||
-                          _connectedTarget != null)
+                      if (_mode != AppMode.idle)
                         IconButton(
-                          onPressed: () {
-                            _engine.stopAll();
-                            setState(() {
-                              _receiverQrData = null;
-                              _isScanning = false;
-                              _connectedTarget = null;
-                              _selectedFiles = [];
-                              _currentProgress = null;
-                              _statusMessage = 'جاهز للانتقال الآني بسرعة البرق';
-                            });
-                          },
-                          icon: const Icon(Icons.close, color: Colors.white70),
+                          onPressed: _reset,
+                          style: IconButton.styleFrom(
+                            backgroundColor: Colors.white10,
+                          ),
+                          icon: const Icon(Icons.close, color: Colors.white),
                         ),
                     ],
                   ),
 
-                  const Spacer(),
-
-                  // منطقة عرض الباركود للمستقبل
-                  if (_receiverQrData != null)
-                    Container(
-                      padding: const EdgeInsets.all(18),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF141419).withOpacity(0.95),
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(
-                            color: const Color(0xFFFFD600), width: 2),
-                        boxShadow: [
-                          BoxShadow(
-                            color: const Color(0xFFFFD600).withOpacity(0.25),
-                            blurRadius: 24,
+                  // المنطقة التفاعلية
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      // عرض الباركود للمستقبل
+                      if (_mode == AppMode.receiving && _qrData != null)
+                        Container(
+                          padding: const EdgeInsets.all(16),
+                          decoration: BoxDecoration(
+                            color: const Color(0xEB121218),
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(color: const Color(0xFFFFD600), width: 2),
                           ),
-                        ],
-                      ),
-                      child: Column(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                            child: QrImageView(
-                              data: jsonEncode(_receiverQrData),
-                              version: QrVersions.auto,
-                              size: 200.0,
-                              eyeStyle: const QrEyeStyle(
-                                eyeShape: QrEyeShape.square,
-                                color: Colors.black,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          const Text(
-                            'ختم الانتقال الآني نشط',
-                            style: TextStyle(
-                              color: Color(0xFFFFD600),
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                  // منطقة الكاميرا لمسح الباركود
-                  if (_isScanning)
-                    Container(
-                      height: 260,
-                      width: 260,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(
-                            color: const Color(0xFFFFD600), width: 3),
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: MobileScanner(
-                        onDetect: _onQrDetected,
-                      ),
-                    ),
-
-                  // منطقة الملفات المحددة وزر الإرسال
-                  if (_connectedTarget != null && !_isScanning)
-                    Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF141419).withOpacity(0.92),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: Column(
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          child: Column(
                             children: [
-                              Text(
-                                'الملفات المحددة: ${_selectedFiles.length}',
-                                style: const TextStyle(
+                              Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
                                   color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 16,
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: QrImageView(
+                                  data: _qrData!,
+                                  version: QrVersions.auto,
+                                  size: 180,
                                 ),
                               ),
-                              TextButton.icon(
-                                onPressed: _isSending ? null : _pickFiles,
-                                icon: const Icon(Icons.add_circle_outline,
-                                    color: Color(0xFFFFD600)),
-                                label: const Text(
-                                  'تحديد ملفات',
-                                  style: TextStyle(color: Color(0xFFFFD600)),
+                              const SizedBox(height: 10),
+                              Text(
+                                _receiverDisplayInfo ?? 'ختم الوميض نشط',
+                                style: const TextStyle(
+                                  color: Color(0xFFFFD600),
+                                  fontWeight: FontWeight.bold,
                                 ),
                               ),
                             ],
                           ),
-                          if (_selectedFiles.isNotEmpty) ...[
-                            const SizedBox(height: 12),
-                            SizedBox(
-                              width: double.infinity,
-                              height: 52,
+                        ),
+
+                      // مربع كاميرا مسح الباركود للمرسل
+                      if (_mode == AppMode.sending && _targetIp == null && _scannerController != null)
+                        Container(
+                          width: 250,
+                          height: 250,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(color: const Color(0xFFFFD600), width: 3),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: MobileScanner(
+                            controller: _scannerController!,
+                            onDetect: _onQrDetected,
+                            errorBuilder: (context, error, child) {
+                              return Container(
+                                color: const Color(0xFF14141A),
+                                padding: const EdgeInsets.all(16),
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    const Icon(Icons.videocam_off, color: Colors.redAccent, size: 36),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      'تعذر تشغيل الكاميرا\nالرمز: ${error.errorCode.name}',
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: Color(0xFFFFD600),
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                    if (error.errorDetails?.message != null) ...[
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        error.errorDetails!.message!,
+                                        textAlign: TextAlign.center,
+                                        maxLines: 3,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(color: Colors.white70, fontSize: 11),
+                                      ),
+                                    ],
+                                    const SizedBox(height: 10),
+                                    ElevatedButton.icon(
+                                      onPressed: () {
+                                        _initScannerController();
+                                        setState(() {});
+                                      },
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: const Color(0xFFFFD600),
+                                        foregroundColor: Colors.black,
+                                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                      ),
+                                      icon: const Icon(Icons.refresh, size: 16),
+                                      label: const Text('إعادة المحاولة', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+
+                      // بطاقة اختيار وإرسال الملفات بعد المسح
+                      if (_mode == AppMode.sending && _targetIp != null)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(16),
+                          decoration: BoxDecoration(
+                            color: const Color(0xEB121218),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: Colors.white12),
+                          ),
+                          child: Column(
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(
+                                    'الملفات المحددة: ${_selectedFiles.length}',
+                                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                                  ),
+                                  OutlinedButton.icon(
+                                    onPressed: _pickFiles,
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: const Color(0xFFFFD600),
+                                      side: const BorderSide(color: Color(0xFFFFD600)),
+                                    ),
+                                    icon: const Icon(Icons.folder_open, size: 18),
+                                    label: const Text('اختيار ملفات'),
+                                  ),
+                                ],
+                              ),
+                              if (_selectedFiles.isNotEmpty) ...[
+                                const SizedBox(height: 12),
+                                SizedBox(
+                                  width: double.infinity,
+                                  height: 50,
+                                  child: ElevatedButton.icon(
+                                    onPressed: _isTransferring ? null : _sendNow,
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: const Color(0xFFFFD600),
+                                      foregroundColor: Colors.black,
+                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                                    ),
+                                    icon: const Icon(Icons.bolt),
+                                    label: const Text(
+                                      'إرسال الآن بسرعة البرق',
+                                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+
+                      // شريط تقدم الشوريكين
+                      if (_isTransferring) ...[
+                        const SizedBox(height: 14),
+                        ShurikenProgressBar(
+                          fileName: _currentFileName,
+                          progress: _progress,
+                          speedMBps: _speedMBps,
+                        ),
+                      ],
+
+                      const SizedBox(height: 14),
+
+                      // صندوق التشخيص والأخطاء + أزرار تفعيل الواي فاي والموقع الفورية
+                      if (_errorDetail != null)
+                        Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0x33FF1744),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: Colors.redAccent),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  const Icon(Icons.error_outline, color: Colors.redAccent, size: 20),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      _statusMessage,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                _errorDetail!,
+                                style: const TextStyle(color: Colors.white70, fontSize: 12),
+                              ),
+                              if (_showSystemButtons) ...[
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: ElevatedButton.icon(
+                                        onPressed: () => AppSettings.openAppSettings(type: AppSettingsType.location),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: const Color(0xFFFFD600),
+                                          foregroundColor: Colors.black,
+                                          padding: const EdgeInsets.symmetric(vertical: 8),
+                                        ),
+                                        icon: const Icon(Icons.location_on, size: 18),
+                                        label: const Text('تشغيل الموقع', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: ElevatedButton.icon(
+                                        onPressed: () => AppSettings.openAppSettings(type: AppSettingsType.wifi),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: Colors.white12,
+                                          foregroundColor: const Color(0xFFFFD600),
+                                          side: const BorderSide(color: Color(0xFFFFD600)),
+                                          padding: const EdgeInsets.symmetric(vertical: 8),
+                                        ),
+                                        icon: const Icon(Icons.wifi, size: 18),
+                                        label: const Text('فتح الواي فاي', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ],
+                          ),
+                        )
+                      else
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: Colors.black54,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: Colors.white10),
+                          ),
+                          child: Text(
+                            _statusMessage,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.white70, fontSize: 13),
+                          ),
+                        ),
+
+                      const SizedBox(height: 16),
+
+                      // أزرار التحكم السفلية
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SizedBox(
+                              height: 56,
                               child: ElevatedButton.icon(
-                                onPressed: _isSending ? null : _startSending,
+                                onPressed: _startSending,
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: const Color(0xFFFFD600),
                                   foregroundColor: Colors.black,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(14),
-                                  ),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                                 ),
-                                icon: const Icon(Icons.flash_on, size: 26),
-                                label: const Text(
-                                  'إرسال الآن بسرعة البرق',
-                                  style: TextStyle(
-                                    fontSize: 17,
-                                    fontWeight: FontWeight.w900,
-                                  ),
-                                ),
+                                icon: const Icon(Icons.qr_code_scanner),
+                                label: const Text('إرسال', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
                               ),
                             ),
-                          ],
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: SizedBox(
+                              height: 56,
+                              child: OutlinedButton.icon(
+                                onPressed: _startReceiving,
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: const Color(0xFFFFD600),
+                                  backgroundColor: Colors.black54,
+                                  side: const BorderSide(color: Color(0xFFFFD600), width: 2),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                                ),
+                                icon: const Icon(Icons.qr_code_2),
+                                label: const Text('استقبال', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
+                              ),
+                            ),
+                          ),
                         ],
-                      ),
-                    ),
-
-                  const SizedBox(height: 16),
-
-                  // شريط تقدم الشوريكين المتحرك أثناء النقل
-                  if (_currentProgress != null)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 16),
-                      child: ShurikenProgressBar(
-                        progress: _currentProgress!.progress,
-                        speedMBps: _currentProgress!.speedMBps,
-                        fileName: _currentProgress!.fileName,
-                      ),
-                    ),
-
-                  // شريط الحالة
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 14, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.black54,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      _statusMessage,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(height: 18),
-
-                  // أزرار التحكم الرئيسية (إرسال / استقبال)
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SizedBox(
-                          height: 58,
-                          child: ElevatedButton.icon(
-                            onPressed: _activateSendMode,
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: const Color(0xFFFFD600),
-                              foregroundColor: Colors.black,
-                              elevation: 8,
-                              shadowColor:
-                                  const Color(0xFFFFD600).withOpacity(0.5),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(16),
-                              ),
-                            ),
-                            icon: const Icon(Icons.qr_code_scanner, size: 26),
-                            label: const Text(
-                              'إرسال',
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w900,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: SizedBox(
-                          height: 58,
-                          child: OutlinedButton.icon(
-                            onPressed: _activateReceiveMode,
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: const Color(0xFFFFD600),
-                              side: const BorderSide(
-                                  color: Color(0xFFFFD600), width: 2),
-                              backgroundColor: Colors.black.withOpacity(0.65),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(16),
-                              ),
-                            ),
-                            icon: const Icon(Icons.qr_code_2, size: 26),
-                            label: const Text(
-                              'استقبال',
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w900,
-                              ),
-                            ),
-                          ),
-                        ),
                       ),
                     ],
                   ),
