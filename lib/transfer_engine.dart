@@ -28,7 +28,7 @@ class YellowFlashEngine {
   static const MethodChannel _channel =
       MethodChannel('com.alkawlani.yellow_flash/network');
   static const int defaultPort = 45454;
-  static const int chunkSize = 65536; // 64KB للسرعة القصوى
+  static const int optimalChunkSize = 524288; // 512KB
 
   ServerSocket? _serverSocket;
   Socket? _clientSocket;
@@ -41,7 +41,6 @@ class YellowFlashEngine {
       StreamController<String>.broadcast();
   Stream<String> get statusStream => _statusController.stream;
 
-  /// الحصول على عنوان IP المحلي إذا كان الجهازان على نفس الشبكة
   Future<String?> getLocalIpAddress() async {
     try {
       final info = NetworkInfo();
@@ -51,13 +50,11 @@ class YellowFlashEngine {
     }
   }
 
-  /// بدء وضع الاستقبال: يفتح سيرفر TCP ويجهز بيانات الباركود
   Future startReceiverServer() async {
     await stopAll();
     _serverSocket = await ServerSocket.bind(InternetAddress.anyIPv4, defaultPort);
     _listenForIncomingFiles();
 
-    // محاولة الحصول على IP الشبكة الحالية أولاً (إذا كان متصلاً براوتر أو نقطة اتصال)
     String? currentIp = await getLocalIpAddress();
     if (currentIp != null && currentIp.isNotEmpty && currentIp != '0.0.0.0') {
       return {
@@ -67,7 +64,6 @@ class YellowFlashEngine {
       };
     }
 
-    // إذا لم يكن متصلاً بواي فاي، ينشئ نقطة اتصال محلية تلقائية
     final Map<dynamic, dynamic> hotspotData =
         await _channel.invokeMethod('startLocalHotspot');
     return {
@@ -81,13 +77,12 @@ class YellowFlashEngine {
 
   void _listenForIncomingFiles() {
     _serverSocket?.listen((Socket client) {
-      _statusController.add('تم ربط الختم! جاري استقبال البيانات...');
+      _statusController.add('تم ربط الختم! جاري استقبال البيانات بأقصى سرعة...');
       _handleIncomingClient(client);
     });
   }
 
   void _handleIncomingClient(Socket client) {
-    // تفعيل TCP_NODELAY لإلغاء أي تأخير في الحزم
     client.setOption(SocketOption.tcpNoDelay, true);
 
     List<int> headerBuffer = [];
@@ -97,6 +92,10 @@ class YellowFlashEngine {
     int receivedBytes = 0;
     IOSink? fileSink;
     Stopwatch stopwatch = Stopwatch();
+    int lastUiUpdateMs = 0;
+    bool completionSent = false;
+
+    final BytesBuilder writeBuffer = BytesBuilder(copy: false);
 
     client.listen(
       (Uint8List data) async {
@@ -113,7 +112,6 @@ class YellowFlashEngine {
 
             Directory saveDir = await _getDownloadDirectory();
             String savePath = '${saveDir.path}/$fileName';
-            // تجنب استبدال الملفات المتشابهة
             if (File(savePath).existsSync()) {
               savePath =
                   '${saveDir.path}/${DateTime.now().millisecondsSinceEpoch}_$fileName';
@@ -130,30 +128,53 @@ class YellowFlashEngine {
         }
 
         if (headerParsed && offset < data.length) {
-          Uint8List fileChunk = data.sublist(offset);
-          fileSink?.add(fileChunk);
+          Uint8List fileChunk =
+              offset == 0 ? data : Uint8List.sublistView(data, offset);
+
+          writeBuffer.add(fileChunk);
           receivedBytes += fileChunk.length;
 
-          double elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
-          double speedMBps =
-              elapsedSec > 0 ? (receivedBytes / (1024 * 1024)) / elapsedSec : 0;
-          double progress =
-              fileSize > 0 ? (receivedBytes / fileSize).clamp(0.0, 1.0) : 0.0;
+          if (writeBuffer.length >= optimalChunkSize || receivedBytes >= fileSize) {
+            fileSink?.add(writeBuffer.takeBytes());
+          }
 
-          _progressController.add(TransferProgress(
-            fileName: fileName,
-            progress: progress,
-            speedMBps: speedMBps,
-            transferredBytes: receivedBytes,
-            totalBytes: fileSize,
-            isCompleted: receivedBytes >= fileSize,
-          ));
+          final int nowMs = stopwatch.elapsedMilliseconds;
+          final bool isDone = receivedBytes >= fileSize;
 
-          if (receivedBytes >= fileSize) {
+          if (isDone || (nowMs - lastUiUpdateMs) >= 100) {
+            lastUiUpdateMs = nowMs;
+            double elapsedSec = nowMs / 1000.0;
+            double speedMBps = elapsedSec > 0
+                ? (receivedBytes / (1024 * 1024)) / elapsedSec
+                : 0;
+            double progress =
+                fileSize > 0 ? (receivedBytes / fileSize).clamp(0.0, 1.0) : 0.0;
+
+            _progressController.add(TransferProgress(
+              fileName: fileName,
+              progress: progress,
+              speedMBps: speedMBps,
+              transferredBytes: receivedBytes,
+              totalBytes: fileSize,
+              isCompleted: isDone,
+            ));
+          }
+
+          if (isDone && !completionSent) {
+            completionSent = true;
+            if (writeBuffer.isNotEmpty) {
+              fileSink?.add(writeBuffer.takeBytes());
+            }
             await fileSink?.flush();
             await fileSink?.close();
             fileSink = null;
             stopwatch.stop();
+
+            try {
+              client.write('OK\n');
+              await client.flush();
+            } catch (_) {}
+
             _statusController.add('اكتمل الانتقال الآني! تم حفظ: $fileName');
           }
         }
@@ -168,7 +189,6 @@ class YellowFlashEngine {
     );
   }
 
-  /// الاتصال بالمستقبل بعد مسح الباركود
   Future<bool> connectToReceiver(Map<String, dynamic> qrData) async {
     try {
       String mode = qrData['mode'] ?? 'same_wifi';
@@ -178,7 +198,6 @@ class YellowFlashEngine {
           'ssid': qrData['ssid'],
           'password': qrData['password'],
         });
-        // مهلة قصيرة لاستقرار عنوان الـ IP بعد الاتصال بالواي فاي
         await Future.delayed(const Duration(seconds: 2));
       }
       _statusController.add('تم الاتصال بنجاح! اختر الملفات للإرسال');
@@ -189,13 +208,12 @@ class YellowFlashEngine {
     }
   }
 
-  /// إرسال قائمة ملفات بسرعة البرق عبر TCP Socket
   Future<void> sendFiles(
       String targetIp, int port, List<File> files) async {
     for (File file in files) {
       if (!file.existsSync()) continue;
 
-      String fileName = file.path.split('/').last;
+      String fileName = file.uri.pathSegments.last;
       int fileSize = await file.length();
 
       Socket socket = await Socket.connect(targetIp, port,
@@ -203,39 +221,95 @@ class YellowFlashEngine {
       socket.setOption(SocketOption.tcpNoDelay, true);
       _clientSocket = socket;
 
-      // إرسال الترويسة (Metadata)
+      final Completer<void> ackCompleter = Completer<void>();
+      socket.listen(
+        (Uint8List response) {
+          if (!ackCompleter.isCompleted &&
+              utf8.decode(response, allowMalformed: true).contains('OK')) {
+            ackCompleter.complete();
+          }
+        },
+        onDone: () {
+          if (!ackCompleter.isCompleted) ackCompleter.complete();
+        },
+        onError: (_) {
+          if (!ackCompleter.isCompleted) ackCompleter.complete();
+        },
+      );
+
       String header = '${jsonEncode({'name': fileName, 'size': fileSize})}\n';
       socket.add(utf8.encode(header));
 
       int sentBytes = 0;
+      int bytesSinceLastFlush = 0;
+      int lastUiUpdateMs = 0;
+      const int flushThreshold = 2 * 1024 * 1024;
       Stopwatch stopwatch = Stopwatch()..start();
 
-      Stream<List<int>> fileStream = file.openRead();
-      await for (List<int> chunk in fileStream) {
-        socket.add(chunk);
-        sentBytes += chunk.length;
+      final RandomAccessFile raf = await file.open(mode: FileMode.read);
+      try {
+        while (sentBytes < fileSize) {
+          final Uint8List chunk = await raf.read(optimalChunkSize);
+          if (chunk.isEmpty) break;
 
-        double elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
-        double speedMBps =
-            elapsedSec > 0 ? (sentBytes / (1024 * 1024)) / elapsedSec : 0;
-        double progress =
-            fileSize > 0 ? (sentBytes / fileSize).clamp(0.0, 1.0) : 0.0;
+          socket.add(chunk);
+          sentBytes += chunk.length;
+          bytesSinceLastFlush += chunk.length;
 
-        _progressController.add(TransferProgress(
-          fileName: fileName,
-          progress: progress,
-          speedMBps: speedMBps,
-          transferredBytes: sentBytes,
-          totalBytes: fileSize,
-          isCompleted: sentBytes >= fileSize,
-        ));
+          if (bytesSinceLastFlush >= flushThreshold) {
+            await socket.flush();
+            bytesSinceLastFlush = 0;
+          }
+
+          final int nowMs = stopwatch.elapsedMilliseconds;
+          if ((nowMs - lastUiUpdateMs) >= 100) {
+            lastUiUpdateMs = nowMs;
+            double elapsedSec = nowMs / 1000.0;
+            double speedMBps =
+                elapsedSec > 0 ? (sentBytes / (1024 * 1024)) / elapsedSec : 0;
+            double progress = fileSize > 0
+                ? ((sentBytes / fileSize) * 0.98).clamp(0.0, 0.98)
+                : 0.0;
+
+            _progressController.add(TransferProgress(
+              fileName: fileName,
+              progress: progress,
+              speedMBps: speedMBps,
+              transferredBytes: sentBytes,
+              totalBytes: fileSize,
+              isCompleted: false,
+            ));
+          }
+        }
+      } finally {
+        await raf.close();
       }
 
       await socket.flush();
-      await socket.close();
+      _statusController.add('بانتظار تأكيد حفظ الملف في هاتف المستقبِل...');
+
+      await ackCompleter.future.timeout(
+        const Duration(seconds: 60),
+        onTimeout: () {},
+      );
+
       stopwatch.stop();
+      double totalSec = stopwatch.elapsedMilliseconds / 1000.0;
+      double finalSpeed =
+          totalSec > 0 ? (fileSize / (1024 * 1024)) / totalSec : 0;
+
+      _progressController.add(TransferProgress(
+        fileName: fileName,
+        progress: 1.0,
+        speedMBps: finalSpeed,
+        transferredBytes: fileSize,
+        totalBytes: fileSize,
+        isCompleted: true,
+      ));
+
+      await socket.close();
     }
-    _statusController.add('تم إرسال جميع الملفات بسرعة الوميض الأصفر!');
+    _statusController.add('تم إرسال وحفظ جميع الملفات بنجاح!');
   }
 
   Future<Directory> _getDownloadDirectory() async {

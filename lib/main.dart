@@ -67,6 +67,7 @@ class _HomeScreenState extends State<HomeScreen> {
   double _progress = 0.0;
   double _speedMBps = 0.0;
   bool _isTransferring = false;
+  bool _isPickingFiles = false;
 
   @override
   void initState() {
@@ -193,6 +194,14 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  bool _isSameSubnet(String? ip1, String? ip2) {
+    if (ip1 == null || ip2 == null) return true;
+    final p1 = ip1.split('.');
+    final p2 = ip2.split('.');
+    if (p1.length != 4 || p2.length != 4) return true;
+    return p1[0] == p2[0] && p1[1] == p2[1] && p1[2] == p2[2];
+  }
+
   Future<void> _onQrDetected(BarcodeCapture capture) async {
     if (_targetIp != null) return;
     final raw = capture.barcodes.firstOrNull?.rawValue;
@@ -215,15 +224,27 @@ class _HomeScreenState extends State<HomeScreen> {
 
       await _scannerController?.stop();
       setState(() {
-        _statusMessage = 'تم التقاط الختم! جاري ربط الاتصال...';
+        _statusMessage = 'تم التقاط الختم! جاري التحقق من الشبكة...';
       });
+
+      final String receiverIp = data['ip'];
+      final String? myIp = await _engine.getLocalIpAddress();
+
+      if (data['mode'] == 'same_wifi' && !_isSameSubnet(myIp, receiverIp)) {
+        _setError(
+          'الهاتفان على شبكتين مختلفتين!',
+          'عنوان المستقبِل ($receiverIp) يختلف عن شبكتك (${myIp ?? "غير متصل"}). وصّل الهاتفين بنفس الشبكة أو نقطة الاتصال ثم أعد المحاولة.',
+          showNetworkBtns: true,
+        );
+        return;
+      }
 
       final connected = await _engine.connectToReceiver(data);
       if (connected && mounted) {
         setState(() {
-          _targetIp = data['ip'];
+          _targetIp = receiverIp;
           _targetPort = data['port'] ?? YellowFlashEngine.defaultPort;
-          _statusMessage = 'متصل بـ (${_targetIp}) — اختر الملفات للإرسال';
+          _statusMessage = 'متصل بـ ($_targetIp) — اختر الملفات للإرسال';
         });
       }
     } catch (e) {
@@ -236,6 +257,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _pickFiles() async {
+    if (_isPickingFiles) return;
+    _isPickingFiles = true;
     _clearError();
     try {
       final result = await FilePicker.platform.pickFiles(allowMultiple: true);
@@ -247,6 +270,8 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     } catch (e) {
       _setError('فشل اختيار الملفات', 'التفاصيل التقنية: $e');
+    } finally {
+      _isPickingFiles = false;
     }
   }
 
@@ -282,6 +307,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _targetPort = null;
       _selectedFiles = [];
       _isTransferring = false;
+      _isPickingFiles = false;
       _statusMessage = 'جاهز للانتقال الآني بسرعة البرق';
     });
   }
@@ -319,7 +345,6 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  // الشريط العلوي
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
@@ -347,12 +372,9 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                     ],
                   ),
-
-                  // المنطقة التفاعلية
                   Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      // عرض الباركود للمستقبل
                       if (_mode == AppMode.receiving && _qrData != null)
                         Container(
                           padding: const EdgeInsets.all(16),
@@ -386,8 +408,6 @@ class _HomeScreenState extends State<HomeScreen> {
                             ],
                           ),
                         ),
-
-                      // مربع كاميرا مسح الباركود للمرسل
                       if (_mode == AppMode.sending && _targetIp == null && _scannerController != null)
                         Container(
                           width: 250,
@@ -448,8 +468,6 @@ class _HomeScreenState extends State<HomeScreen> {
                             },
                           ),
                         ),
-
-                      // بطاقة اختيار وإرسال الملفات بعد المسح
                       if (_mode == AppMode.sending && _targetIp != null)
                         Container(
                           width: double.infinity,
@@ -469,7 +487,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                     style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                                   ),
                                   OutlinedButton.icon(
-                                    onPressed: _pickFiles,
+                                    onPressed: _isPickingFiles ? null : _pickFiles,
                                     style: OutlinedButton.styleFrom(
                                       foregroundColor: const Color(0xFFFFD600),
                                       side: const BorderSide(color: Color(0xFFFFD600)),
@@ -502,8 +520,6 @@ class _HomeScreenState extends State<HomeScreen> {
                             ],
                           ),
                         ),
-
-                      // شريط تقدم الشوريكين
                       if (_isTransferring) ...[
                         const SizedBox(height: 14),
                         ShurikenProgressBar(
@@ -512,10 +528,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           speedMBps: _speedMBps,
                         ),
                       ],
-
                       const SizedBox(height: 14),
-
-                      // صندوق التشخيص والأخطاء + أزرار تفعيل الواي فاي والموقع الفورية
                       if (_errorDetail != null)
                         Container(
                           width: double.infinity,
@@ -601,10 +614,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             style: const TextStyle(color: Colors.white70, fontSize: 13),
                           ),
                         ),
-
                       const SizedBox(height: 16),
-
-                      // أزرار التحكم السفلية
                       Row(
                         children: [
                           Expanded(
